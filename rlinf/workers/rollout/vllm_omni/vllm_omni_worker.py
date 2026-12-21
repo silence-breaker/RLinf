@@ -274,34 +274,44 @@ class VllmOmniWorker(Worker):
         """Return the HTTP endpoint URL registered with :class:`SessionServerWorker`."""
         return self._server_url
 
+    def get_weight_version(self) -> int:
+        """Return the committed policy version for this rollout server."""
+        return self.version
+
     @contextmanager
-    def _wte_update(self, default_version: Any = None):
+    def _wte_update(self, publication_version: int):
         if self._client is None or self._weight_target is None:
             raise RuntimeError("init_worker() must be called before weight sync.")
+        if publication_version <= self.version:
+            raise ValueError("The publication version must advance the loaded policy")
         self._weight_target.loaded_count = 0
-        ver_hint = self.version + 1 if default_version is None else default_version
-        token = f"rlinf-rank{self._rank}-v{ver_hint}-{uuid.uuid4().hex[:8]}"
-        state = {"version": ver_hint}
+        token = f"rlinf-rank{self._rank}-v{publication_version}-{uuid.uuid4().hex}"
         self._client.start_weight_update(update_id=token)
         try:
-            yield state
-            target_ver = state["version"]
-            fin = self._client.finish_weight_update(
-                update_id=token, weight_version=str(target_ver)
+            yield
+            receipt = self._client.finish_weight_update(
+                update_id=token, weight_version=str(publication_version)
             )
+            if (
+                not isinstance(receipt, dict)
+                or str(receipt.get("weight_version")) != str(publication_version)
+                or receipt.get("update_id", token) != token
+                or receipt.get("outcome", "COMMITTED") != "COMMITTED"
+            ):
+                raise RuntimeError(
+                    f"Omni did not confirm policy version {publication_version} "
+                    f"for update {token}"
+                )
         except Exception:
             self._client._abort_failed_update(token)
             raise
-        actual = str(
-            fin.get("weight_version", target_ver)
-            if isinstance(fin, dict)
-            else target_ver
-        )
-        self.version = int(actual) if actual.isdigit() else int(target_ver)
+        self.version = publication_version
 
     @Worker.timer("sync_model_from_actor")
-    async def sync_model_from_actor(self) -> int:
-        """Receive actor weights via BucketWeightSyncer and push via WTE."""
+    async def sync_model_from_actor(
+        self, publication_version: int | None = None
+    ) -> int:
+        """Publish one policy, independent of the actor step in the buckets."""
         if self.only_eval:
             raise RuntimeError("Standalone evaluation has no actor to synchronize")
         if self._client is None or self._weight_target is None:
@@ -341,12 +351,13 @@ class VllmOmniWorker(Worker):
                 state_dict=None, recv=recv_func, send=send_func
             )
 
-        with self._wte_update() as state:
-            state["version"] = await self.weight_syncer.apply(
-                self._weight_target, recv_func
-            )
+        if publication_version is None:
+            publication_version = self.version + 1
+        with self._wte_update(publication_version):
+            actor_step = await self.weight_syncer.apply(self._weight_target, recv_func)
         self.log_info(
-            f"VllmOmniWorker weight update applied: version={self.version}, "
+            f"VllmOmniWorker weight update applied: actor_step={actor_step}, "
+            f"version={self.version}, "
             f"loaded={self._weight_target.loaded_count}."
         )
         gc.collect()

@@ -265,7 +265,19 @@ class EmbodiedRunner:
             raise
 
     def update_rollout_weights(self):
-        rollout_handle: Handle = self.rollout.sync_model_from_actor()
+        expected_versions = None
+        if (
+            self.session_server is not None
+            and self.cfg.rollout.get("rollout_backend") == "vllm_omni"
+        ):
+            loaded = self.rollout.get_weight_version().wait()
+            publication_version = max(loaded) + 1
+            expected_versions = [publication_version] * len(loaded)
+            rollout_handle: Handle = self.rollout.sync_model_from_actor(
+                publication_version=publication_version
+            )
+        else:
+            rollout_handle = self.rollout.sync_model_from_actor()
         actor_handle: Handle = self.actor.sync_model_to_rollout()
         if isinstance(actor_handle, Handle) and isinstance(rollout_handle, Handle):
             while not actor_handle.done() and not rollout_handle.done():
@@ -277,6 +289,10 @@ class EmbodiedRunner:
             actor_handle.wait()
             versions = rollout_handle.wait()
         if self.session_server is not None:
+            if expected_versions is not None and versions != expected_versions:
+                raise RuntimeError(
+                    f"Expected all Omni rollouts to confirm {expected_versions}, got {versions}"
+                )
             self.session_server.set_loaded_versions(
                 {idx: int(version) for idx, version in enumerate(versions)}
             ).wait()

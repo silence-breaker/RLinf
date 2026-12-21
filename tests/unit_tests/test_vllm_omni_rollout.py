@@ -567,6 +567,91 @@ def test_embodied_entry_vllm_omni_sharding_and_terminal_bootstrap(
     assert batch["final_forward_inputs"]["chains"].shape == (1, B, 4, 10, 32)
 
 
+def test_omni_publications_are_independent_of_actor_steps() -> None:
+    worker, client = _setup_worker()
+    with (
+        patch.object(worker.weight_syncer, "receiver_initialized", return_value=True),
+        patch.object(
+            worker.weight_syncer, "apply", new=AsyncMock(side_effect=[0, 1, 1, 8])
+        ),
+    ):
+        for version in range(1, 5):
+            client.finish_weight_update.return_value = {"weight_version": str(version)}
+            assert asyncio.run(worker.sync_model_from_actor()) == version
+            assert worker.get_weight_version() == version
+            token = client.start_weight_update.call_args.kwargs["update_id"]
+            client.finish_weight_update.assert_called_with(
+                update_id=token, weight_version=str(version)
+            )
+    tokens = {
+        call.kwargs["update_id"] for call in client.start_weight_update.call_args_list
+    }
+    assert len(tokens) == 4
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        {},
+        {"weight_version": "2"},
+        {"weight_version": "1", "update_id": "wrong-session"},
+        {"weight_version": "1", "outcome": "IN_PROGRESS"},
+    ],
+)
+def test_omni_requires_a_matching_finish_receipt(receipt: dict) -> None:
+    worker, client = _setup_worker()
+    client.finish_weight_update.return_value = receipt
+    with (
+        patch.object(worker.weight_syncer, "receiver_initialized", return_value=True),
+        patch.object(worker.weight_syncer, "apply", new=AsyncMock(return_value=0)),
+        pytest.raises(RuntimeError, match="did not confirm"),
+    ):
+        asyncio.run(worker.sync_model_from_actor())
+    assert worker.get_weight_version() == 0
+    client._abort_failed_update.assert_called_once_with(
+        client.start_weight_update.call_args.kwargs["update_id"]
+    )
+
+
+@pytest.mark.parametrize("versions", [[4, 4], [4, 3], [4]])
+def test_omni_runner_requires_all_publication_receipts(versions: list[int]) -> None:
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    runner = SimpleNamespace(
+        cfg=_make_cfg(),
+        rollout=MagicMock(),
+        actor=MagicMock(),
+        session_server=MagicMock(),
+    )
+    runner.rollout.get_weight_version.return_value.wait.return_value = [0, 3]
+    runner.rollout.sync_model_from_actor.return_value.wait.return_value = versions
+    if versions == [4, 4]:
+        EmbodiedRunner.update_rollout_weights(runner)
+        runner.session_server.set_loaded_versions.assert_called_once_with({0: 4, 1: 4})
+    else:
+        with pytest.raises(RuntimeError, match="all Omni rollouts"):
+            EmbodiedRunner.update_rollout_weights(runner)
+        runner.session_server.set_loaded_versions.assert_not_called()
+    runner.rollout.sync_model_from_actor.assert_called_once_with(publication_version=4)
+
+
+def test_omni_version_coordination_leaves_sglang_unchanged() -> None:
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    runner = SimpleNamespace(
+        cfg=_make_cfg(),
+        rollout=MagicMock(),
+        actor=MagicMock(),
+        session_server=MagicMock(),
+    )
+    runner.cfg.rollout.rollout_backend = "sglang"
+    runner.rollout.sync_model_from_actor.return_value.wait.return_value = [2, 3]
+    EmbodiedRunner.update_rollout_weights(runner)
+    runner.rollout.get_weight_version.assert_not_called()
+    runner.rollout.sync_model_from_actor.assert_called_once_with()
+    runner.session_server.set_loaded_versions.assert_called_once_with({0: 2, 1: 3})
+
+
 def test_vllm_omni_worker_lifecycle_multi_rank_and_wte(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
