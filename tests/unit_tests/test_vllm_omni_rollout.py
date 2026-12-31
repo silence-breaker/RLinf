@@ -956,7 +956,11 @@ def test_auto_launch_validates_deploy_config_backend_before_start(
         with pytest.raises(ValueError) as exc_info:
             w._launch_managed_server(client_backend)
         msg = str(exc_info.value)
-        assert client_backend in msg and yaml_backend in msg and str(deploy_yaml) in msg
+        assert (
+            client_backend in msg
+            and yaml_backend in msg
+            and repr(str(deploy_yaml)) in msg
+        )
         assert started == []
     else:
         w._launch_managed_server(client_backend)
@@ -1027,6 +1031,147 @@ def test_vllm_omni_wte_client_propagates_update_id_ipc_and_nccl(
     )
     assert "update_id" not in orig_payload["update_info"]
     assert collective_posts[-1][1]["update_info"]["update_id"] == "sess-42"
+
+
+def test_hccl_external_server_validation(monkeypatch):
+    import rlinf.config as rlinf_config
+
+    monkeypatch.setattr(rlinf_config, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        rlinf_config, "EmbodiedComponentPlacement", lambda cfg, cl: _FixedPlacement(1)
+    )
+    cfg = _make_cfg()
+    cfg.rollout.vllm_omni.weight_transfer_backend = "hccl"
+    validate_embodied_cfg(cfg)
+    for key, value, message in [
+        ("auto_launch", True, "auto_launch"),
+        ("workers_per_server", 2, "workers_per_server"),
+        (
+            "server_urls",
+            ["http://localhost:8000", "http://localhost:8001"],
+            "one server",
+        ),
+    ]:
+        bad = _make_cfg()
+        bad.rollout.vllm_omni.weight_transfer_backend = "hccl"
+        OmegaConf.update(bad, f"rollout.vllm_omni.{key}", value, force_add=True)
+        with pytest.raises(ValueError, match=message):
+            validate_embodied_cfg(bad)
+    with pytest.raises(ValueError, match="loopback"):
+        _VllmOmniWteClient("http://remote:8100", wte_backend="hccl")
+
+
+def test_hccl_missing_sender_python(monkeypatch):
+    monkeypatch.delenv("RLINF_HCCL_PYTHON", raising=False)
+    client = _VllmOmniWteClient("http://localhost:8100", wte_backend="hccl")
+    try:
+        with pytest.raises(ValueError, match="RLINF_HCCL_PYTHON"):
+            client.ensure_wte_initialized()
+    finally:
+        client.close()
+
+
+def test_hccl_sender_startup_timeout_reaps_child(monkeypatch):
+    import subprocess
+    import sys
+
+    started = []
+    popen = subprocess.Popen
+
+    def launch(cmd, **kwargs):
+        proc = popen([cmd[0], "-c", "import time; time.sleep(60)"], **kwargs)
+        started.append(proc)
+        return proc
+
+    monkeypatch.setenv("RLINF_HCCL_PYTHON", sys.executable)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    client = _VllmOmniWteClient(
+        "http://localhost:8100", wte_backend="hccl", timeout=0.1
+    )
+    try:
+        with pytest.raises(TimeoutError):
+            client.ensure_wte_initialized()
+    finally:
+        client.close()
+    assert started[0].poll() is not None
+
+
+@pytest.mark.parametrize("server_error", [False, True])
+def test_hccl_weight_buckets(monkeypatch, tmp_path, server_error):
+    import subprocess
+    import sys
+
+    from rlinf.workers.rollout.vllm_omni import hccl_sender
+
+    # Substitute the external NPU runtime with a child that reads real buckets.
+    script = tmp_path / "receiver.py"
+    script.write_text(
+        """import json, sys
+from safetensors.torch import load_file
+print("1", end="", flush=True)
+assert json.loads(input())["world_size"] == 2
+print("1", end="", flush=True)
+for line in sys.stdin:
+    tensors = load_file(json.loads(line)["path"])
+    assert sorted(tensors) == ["bias", "weight"]
+    assert tensors["weight"].tolist() == [[0, 2], [1, 3]]
+    del tensors
+    print("1", end="", flush=True)
+""",
+        encoding="utf-8",
+    )
+    popen = subprocess.Popen
+    monkeypatch.setenv("RLINF_HCCL_PYTHON", sys.executable)
+    monkeypatch.setattr(hccl_sender, "_STAGING_DIR", tmp_path)
+    monkeypatch.setattr(
+        subprocess, "Popen", lambda cmd, **kw: popen([cmd[0], str(script)], **kw)
+    )
+    calls = []
+
+    def post(session, url, *, json, timeout):
+        endpoint = url.rsplit("/", 1)[-1]
+        calls.append((endpoint, json))
+        if server_error and endpoint == "update_weights":
+            raise requests.HTTPError("rejected")
+        return SimpleNamespace(raise_for_status=lambda: None, content=b"")
+
+    monkeypatch.setattr(requests.Session, "post", post)
+    client = _VllmOmniWteClient("http://127.0.0.1:8100", wte_backend="hccl")
+    bucket = {"weight": torch.arange(4).view(2, 2).T, "bias": torch.zeros(2)}
+    try:
+        client.ensure_wte_initialized()
+        client.start_weight_update(update_id="u1")
+        if server_error:
+            with pytest.raises(requests.HTTPError, match="rejected"):
+                client.update_weights(bucket)
+            with pytest.raises(RuntimeError, match="Restart"):
+                client.update_weights(bucket)
+            client.abort_weight_update(update_id="u1")
+        else:
+            client.update_weights(bucket)
+            client.update_weights(bucket)
+            client.finish_weight_update(update_id="u1", weight_version="3")
+    finally:
+        client.close()
+    assert not list(tmp_path.rglob("*.safetensors"))
+    assert calls[0][0] == "init_weight_transfer_engine"
+    init = calls[0][1]["init_info"]
+    assert (init["world_size"], init["rank_offset"], init["packed"]) == (2, 1, False)
+    updates = [
+        payload["update_info"] for path, payload in calls if path == "update_weights"
+    ]
+    assert updates == [
+        {
+            "names": ["bias", "weight"],
+            "dtype_names": ["float32", "int64"],
+            "shapes": [[2], [2, 2]],
+            "packed": False,
+            "update_id": "u1",
+        }
+    ] * (1 if server_error else 2)
+    assert calls[-1][0] == (
+        "abort_weight_update" if server_error else "finish_weight_update"
+    )
 
 
 def test_wte_update_initializes_before_start_and_shutdown_stops_worker() -> None:

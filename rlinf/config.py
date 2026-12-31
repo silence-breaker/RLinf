@@ -3935,11 +3935,21 @@ def validate_openpi_vllm_omni_cfg(cfg: Any, *, only_eval: bool = False) -> None:
             f"got {image_dtype!r}."
         )
     wte_backend = str(omni_section.get("weight_transfer_backend", "ipc"))
-    if wte_backend not in {"ipc", "nccl"}:
+    if wte_backend not in {"ipc", "nccl", "hccl"}:
         raise ValueError(
-            "rollout.vllm_omni.weight_transfer_backend must be 'ipc' or 'nccl', "
+            "rollout.vllm_omni.weight_transfer_backend must be 'ipc', 'nccl' or 'hccl', "
             f"got {wte_backend!r}."
         )
+    if wte_backend == "hccl":
+        if omni_section.get("auto_launch", False):
+            raise ValueError(
+                "HCCL requires an external Omni server (auto_launch=false)."
+            )
+        if int(omni_section.get("workers_per_server", 1)) != 1:
+            raise ValueError("HCCL requires workers_per_server=1.")
+        urls = omni_section.get("server_urls")
+        if urls is not None and len(urls) != 1:
+            raise ValueError("HCCL requires exactly one server URL.")
     timeout = _coerce_cfg_float(
         omni_section, "timeout", 120.0, path="rollout.vllm_omni"
     )

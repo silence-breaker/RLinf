@@ -139,6 +139,30 @@ Keep ``algorithm.recompute_logprobs: True`` and ``algorithm.importance_sampling_
         - ``120.0``
         - Control HTTP timeout in seconds.
 
+Use HCCL on Two Ascend NPUs
+---------------------------
+
+Start one external vLLM-Omni server on the same host with a separate NPU,
+tensor parallel size 1 and ``--weight-transfer-config '{"backend":"hccl"}'``.
+Set the following fields in the RLinf configuration.
+
+.. code-block:: yaml
+
+   rollout:
+     vllm_omni:
+       auto_launch: false
+       server_url: http://127.0.0.1:8100
+       weight_transfer_backend: hccl
+       workers_per_server: 1
+
+Set ``RLINF_HCCL_PYTHON`` to the absolute path of a Python executable with
+vLLM-Ascend, torch-npu and safetensors installed. You can also use a wrapper
+that activates this environment and runs ``exec python "$@"``. Keep the worker's
+visible devices and write any wrapper logs to stderr. The sender uses
+``ipc_device_index`` (default ``0``) in the rollout worker's visible devices.
+Reserve enough space in ``/dev/shm`` for one weight bucket. After a collective
+failure, restart both peers and reload a known checkpoint before sampling.
+
 Run Training and Evaluation
 ---------------------------
 

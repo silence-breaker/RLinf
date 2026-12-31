@@ -139,6 +139,22 @@ session server 数据面的工作方式见 :doc:`Session Server 架构 <../../co
         - ``120.0``
         - 控制面 HTTP 超时秒数。
 
+在两张昇腾 NPU 上使用 HCCL
+------------------------------
+
+在同一台主机上为 vLLM-Omni 分配一张独立的 NPU。单独启动一个服务进程，将张量并行度设为 1，并传入 ``--weight-transfer-config '{"backend":"hccl"}'``。在 RLinf 配置中设置以下字段。
+
+.. code-block:: yaml
+
+   rollout:
+     vllm_omni:
+       auto_launch: false
+       server_url: http://127.0.0.1:8100
+       weight_transfer_backend: hccl
+       workers_per_server: 1
+
+将 ``RLINF_HCCL_PYTHON`` 设为已安装 vLLM-Ascend、torch-npu 和 safetensors 的 Python 解释器绝对路径。也可以指定一个可执行脚本，由脚本激活该环境并执行 ``exec python "$@"``。脚本应保留采样进程的可见设备设置，并将日志写入标准错误流。发送进程使用采样 Worker 可见设备中的 ``ipc_device_index``，默认为 ``0``。请在 ``/dev/shm`` 中预留足以容纳一个权重分块的空间。集合通信失败后，重启两端并重新加载已知可用的检查点，再恢复采样。
+
 运行训练与独立评测
 ------------------
 

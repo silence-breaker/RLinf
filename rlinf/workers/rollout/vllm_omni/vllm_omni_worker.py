@@ -256,27 +256,36 @@ class _VllmOmniWteClient:
         device_index: int = 0,
         workers_per_server: int = 1,
     ) -> None:
-        from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
-
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
         self.wte_backend = str(wte_backend).strip().lower()
-        if self.wte_backend not in ("ipc", "nccl"):
+        if self.wte_backend not in ("ipc", "nccl", "hccl"):
             raise ValueError(
-                f"Unsupported weight_transfer_backend {wte_backend!r}; expected 'ipc' or 'nccl'."
+                f"Unsupported weight_transfer_backend {wte_backend!r}; expected 'ipc', 'nccl' or 'hccl'."
             )
         self.nccl_lib_path = nccl_lib_path
         self.device_index = int(device_index)
         self.workers_per_server = int(workers_per_server)
-        self._wte_client = WteHttpClient(
-            self.base_url, timeout=self.timeout, device_index=self.device_index
-        )
+        self._hccl_sender = None
+        if self.wte_backend == "hccl":
+            if urlparse(self.base_url).hostname not in {"127.0.0.1", "localhost"}:
+                raise ValueError("HCCL requires a loopback Omni server URL.")
+            self._session = requests.Session()
+            self._session.trust_env = False
+            self._wte_client = None
+        else:
+            from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
+
+            self._wte_client = WteHttpClient(
+                self.base_url, timeout=self.timeout, device_index=self.device_index
+            )
+            self._session = self._wte_client._session
         self._nccl_sender: Any = None
         self._wte_initialized = False
         self._active_update_id: Optional[str] = None
 
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
-        resp = self._wte_client._session.post(
+        resp = self._session.post(
             self.base_url + path, json=payload, timeout=self.timeout
         )
         resp.raise_for_status()
@@ -287,7 +296,7 @@ class _VllmOmniWteClient:
 
     def get_json(self, path: str, timeout: Optional[float] = None) -> dict[str, Any]:
         """Issue a GET request using the pooled HTTP session."""
-        resp = self._wte_client._session.get(
+        resp = self._session.get(
             self.base_url + path,
             timeout=self.timeout if timeout is None else float(timeout),
         )
@@ -319,7 +328,7 @@ class _VllmOmniWteClient:
         )
 
     def ensure_wte_initialized(self) -> None:
-        """Lazily initialize the IPC or NCCL WTE transport once."""
+        """Lazily initialize the configured WTE transport once."""
         if self._wte_initialized:
             return
         if self.wte_backend == "ipc":
@@ -327,6 +336,12 @@ class _VllmOmniWteClient:
 
             validate_cuda_device(self.device_index)
             self._wte_client.init_weight_transfer_engine()
+        elif self.wte_backend == "hccl":
+            from rlinf.workers.rollout.vllm_omni.hccl_sender import HcclWteSender
+
+            self._hccl_sender = HcclWteSender(
+                self._post_json, self.device_index, self.timeout
+            )
         else:
             from rlinf.workers.rollout.vllm.wte.nccl_sender import NcclWteSender
 
@@ -371,6 +386,10 @@ class _VllmOmniWteClient:
                 self._wte_client._post("/update_weights", {"update_info": payload})
             finally:
                 del live_tensors
+        elif self.wte_backend == "hccl":
+            if not effective_id:
+                raise ValueError("HCCL requires a named weight update.")
+            self._hccl_sender.broadcast_tensors(tensors, effective_id)
         else:
             prev_id = self._active_update_id
             self._active_update_id = effective_id
@@ -397,13 +416,19 @@ class _VllmOmniWteClient:
         return result
 
     def close(self) -> None:
-        """Destroy any active NCCL communicator and close the HTTP session."""
+        """Destroy any active communicator and close the HTTP session."""
         try:
+            if self._hccl_sender is not None:
+                self._hccl_sender.close()
+                self._hccl_sender = None
             if self._nccl_sender is not None:
                 self._nccl_sender.destroy(shutdown_receivers=False)
                 self._nccl_sender = None
         finally:
-            self._wte_client.close()
+            if self._wte_client is None:
+                self._session.close()
+            else:
+                self._wte_client.close()
 
 
 class _VllmOmniWTEWeightTarget(torch.nn.Module):
